@@ -1345,6 +1345,7 @@ def test_pcp_dcp_chunk_uploads_avoid_copy_engine(tmp_path, interleave, num_reqs)
 def _check_pcp_dcp_builder_uploads(rank, init_file, trace_dir):
     import json
     from pathlib import Path
+    from unittest.mock import patch
 
     from vllm.config import (
         CacheConfig,
@@ -1440,21 +1441,46 @@ def _check_pcp_dcp_builder_uploads(rank, init_file, trace_dir):
                     )
                 )
             torch.accelerator.synchronize()
-            # Include first-use pair growth, then reuse both staging slots.
-            with torch.profiler.profile(
-                activities=[
-                    torch.profiler.ProfilerActivity.CPU,
-                    torch.profiler.ProfilerActivity.CUDA,
-                ]
-            ) as prof:
-                results = [builder.build(0, inputs[i]) for i in (0, 1, 1, 1, 1)]
+            # Build once with one chunk, then repeat the multi-chunk input.
+            results = []
+            calls_by_build = []
+            with (
+                torch.profiler.profile(
+                    activities=[
+                        torch.profiler.ProfilerActivity.CPU,
+                        torch.profiler.ProfilerActivity.CUDA,
+                    ]
+                ) as prof,
+                patch(
+                    "vllm.v1.attention.backends.mla.indexer.build_pcp_global_chunk_plan",
+                    wraps=build_pcp_global_chunk_plan,
+                ) as planner,
+            ):
+                for i in (0, 1, 1, 1, 1):
+                    start = planner.call_count
+                    results.append(builder.build(0, inputs[i]))
+                    calls_by_build.append(planner.call_args_list[start:])
                 torch.accelerator.synchronize()
             assert results[0].prefill is not None
             assert len(results[0].prefill.chunks) == 1
             assert results[1].prefill is not None
             assert len(results[1].prefill.chunks) > 1
-            for result in results:
+            pairs_by_build = []
+            for result, calls in zip(results, calls_by_build, strict=True):
                 assert result.prefill is not None
+                assert len(calls) == len(result.prefill.chunks)
+                pairs = []
+                for call in calls:
+                    copies = call.kwargs["metadata_copies"]
+                    assert copies is not None
+                    pairs.append((id(copies[0]), id(copies[1])))
+                assert len({cu for cu, _ in pairs}) == len(pairs), (
+                    "Chunks share offset staging"
+                )
+                assert len({idx for _, idx in pairs}) == len(pairs), (
+                    "Chunks share index staging"
+                )
+                pairs_by_build.append(set(pairs))
                 for chunk in result.prefill.chunks:
                     expected = build_pcp_global_chunk_plan(
                         np.arange(chunk.num_reqs),
@@ -1471,6 +1497,8 @@ def _check_pcp_dcp_builder_uploads(rank, init_file, trace_dir):
                         torch.testing.assert_close(
                             actual.cpu(), reference, rtol=0, atol=0
                         )
+            for pairs in pairs_by_build[2:]:
+                assert pairs == pairs_by_build[1], "Same-shape build replaced staging"
             trace = Path(trace_dir) / f"builder-{rank}.json"
             prof.export_chrome_trace(str(trace))
             events = json.loads(trace.read_text())["traceEvents"]
